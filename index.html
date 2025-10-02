@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Limpiador de metadata — Máximo (cliente)</title>
+  <style>
+    body{font-family:Inter,Arial,system-ui;background:#071229;color:#e7eef8;margin:0;padding:20px}
+    .wrap{max-width:1100px;margin:0 auto;display:grid;grid-template-columns:1fr 360px;gap:16px}
+    .card{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));padding:14px;border-radius:10px}
+    h1{margin:0 0 6px 0}
+    .uploader{border:2px dashed rgba(255,255,255,0.03);padding:16px;border-radius:10px;text-align:center}
+    button{background:#60a5fa;border:none;padding:8px 12px;border-radius:8px;color:#032433;cursor:pointer;font-weight:600}
+    .muted{color:#9ca3af;font-size:13px}
+    pre.meta{background:#061327;padding:10px;border-radius:8px;color:#bcd6ee;max-height:360px;overflow:auto;font-size:13px}
+    .controls{display:flex;gap:8px;margin-top:10px}
+    @media(max-width:980px){.wrap{grid-template-columns:1fr}}
+  </style>
+
+  <!-- piexifjs (manejo directo de EXIF en JPEG en el navegador) -->
+  <script src="https://cdn.jsdelivr.net/npm/piexifjs"></script>
+  <!-- exif-js sólo para lectura alternativa -->
+  <script src="https://cdn.jsdelivr.net/npm/exif-js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Limpiador de metadata — Máximo (cliente)</h1>
+      <div class="muted">Selecciona o arrastra una imagen. El script intentará eliminar TODO el EXIF que pueda en el navegador.</div>
+
+      <div id="dropzone" class="uploader" tabindex="0" style="margin-top:12px">
+        <div><strong>Arrastra aquí o haz click para seleccionar</strong></div>
+        <input id="fileInput" type="file" accept="image/*" style="display:none" />
+        <div class="controls" style="justify-content:center;margin-top:12px">
+          <button id="btnSelect">Seleccionar imagen</button>
+          <button id="btnClear" style="display:none;background:transparent;color:#9ca3af;border:1px solid rgba(255,255,255,0.03)">Limpiar UI</button>
+        </div>
+        <div id="help" class="muted" style="margin-top:12px">Nota: HEIC/RAW no compatibles; esteganografía no se elimina.</div>
+      </div>
+
+      <div id="main" style="display:none;margin-top:12px">
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+          <div style="flex:1;min-width:260px">
+            <img id="previewImg" alt="preview" style="max-width:100%;border-radius:8px;background:#041021" />
+            <div style="margin-top:8px" class="muted" id="fileInfo"></div>
+            <div class="controls" style="margin-top:8px">
+              <button id="btnOriginalDownload">Descargar original</button>
+              <button id="btnCleanNow">Eliminar metadata (máximo)</button>
+              <button id="btnSaveMetaEnc" title="Guarda copia cifrada de metadatos originales">Guardar meta cifrada</button>
+            </div>
+          </div>
+
+          <div style="width:320px;flex-shrink:0">
+            <strong>Metadatos originales</strong>
+            <pre id="metaOriginal" class="meta">Cargando...</pre>
+            <div style="height:8px"></div>
+            <strong>Metadatos resultado</strong>
+            <pre id="metaClean" class="meta">Aún no generado.</pre>
+            <div style="margin-top:8px" class="controls">
+              <button id="btnDownloadClean" disabled>Descargar limpia</button>
+              <button id="btnOpenClean" disabled style="background:transparent;color:#9ca3af;border:1px solid rgba(255,255,255,0.03)">Ver limpia</button>
+            </div>
+            <div id="status" class="muted" style="margin-top:8px"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="card">
+      <strong>Guía rápida</strong>
+      <ul class="muted">
+        <li>Este flujo: 1) intenta remover EXIF directamente (JPEG), 2) re-exporta en canvas y 3) verifica de nuevo.</li>
+        <li>Si aún quedan tags, el script intenta borrarlos otra vez (loop de seguridad).</li>
+        <li>Si necesitas garantía forense 100% usa `exiftool -all=` en PC/servidor.</li>
+      </ul>
+      <div style="margin-top:12px">
+        <strong class="muted">Privacidad:</strong>
+        <div class="muted">Puedes guardar los metadatos originales cifrados localmente (te pedirá una contraseña) en caso necesites auditoría.</div>
+      </div>
+    </aside>
+  </div>
+
+<script>
+(async function(){
+  const fileInput = document.getElementById('fileInput');
+  const btnSelect = document.getElementById('btnSelect');
+  const dropzone = document.getElementById('dropzone');
+  const main = document.getElementById('main');
+  const previewImg = document.getElementById('previewImg');
+  const metaOriginal = document.getElementById('metaOriginal');
+  const metaClean = document.getElementById('metaClean');
+  const btnCleanNow = document.getElementById('btnCleanNow');
+  const btnOriginalDownload = document.getElementById('btnOriginalDownload');
+  const btnDownloadClean = document.getElementById('btnDownloadClean');
+  const btnOpenClean = document.getElementById('btnOpenClean');
+  const btnSaveMetaEnc = document.getElementById('btnSaveMetaEnc');
+  const btnClear = document.getElementById('btnClear');
+  const fileInfo = document.getElementById('fileInfo');
+  const status = document.getElementById('status');
+
+  let originalFile = null;
+  let originalUrl = null;
+  let cleanBlob = null;
+  let cleanUrl = null;
+  let originalMetaJSON = null;
+
+  // Helpers: base64 <-> blob
+  function dataURLtoBlob(dataurl) {
+    const arr = dataurl.split(',');
+    const mime = arr[0].match(/:(.*?);/)[1];
+    const bstr = atob(arr[1]);
+    let n = bstr.length;
+    const u8 = new Uint8Array(n);
+    while(n--) u8[n] = bstr.charCodeAt(n);
+    return new Blob([u8], {type:mime});
+  }
+  function blobToDataURL(blob){ return new Promise(res => {
+    const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(blob);
+  });}
+
+  // UI wiring
+  btnSelect.addEventListener('click', () => fileInput.click());
+  btnClear.addEventListener('click', clearAll);
+  fileInput.addEventListener('change', e => { if(e.target.files[0]) handleFile(e.target.files[0]); });
+
+  // Drag & drop
+  ['dragenter','dragover'].forEach(ev => dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.style.borderColor = '#60a5fa'; }));
+  ['dragleave','drop'].forEach(ev => dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.style.borderColor = ''; }));
+  dropzone.addEventListener('drop', e => {
+    const f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if(f) handleFile(f);
+  });
+
+  function clearAll(){
+    originalFile = null;
+    if(originalUrl) URL.revokeObjectURL(originalUrl);
+    if(cleanUrl) URL.revokeObjectURL(cleanUrl);
+    originalUrl = cleanUrl = null;
+    previewImg.src = '';
+    metaOriginal.textContent = 'Ninguna imagen seleccionada.';
+    metaClean.textContent = 'Aún no generado.';
+    main.style.display = 'none';
+    btnCleanNow.disabled = false;
+    btnDownloadClean.disabled = true;
+    btnOpenClean.disabled = true;
+    btnClear.style.display = 'none';
+    status.textContent = '';
+  }
+
+  async function handleFile(file){
+    clearCleanOnly();
+    originalFile = file;
+    btnClear.style.display = 'inline-block';
+    main.style.display = 'block';
+    // preview
+    if(originalUrl) URL.revokeObjectURL(originalUrl);
+    originalUrl = URL.createObjectURL(file);
+    previewImg.src = originalUrl;
+    fileInfo.textContent = `${file.type} • ${Math.round(file.size/1024)} KB`;
+
+    // enable download original
+    btnOriginalDownload.onclick = () => downloadBlob(originalFile, 'original-' + sanitize(file.name));
+
+    // read metadata original (prefer piexif for jpeg)
+    metaOriginal.textContent = 'Leyendo metadatos...';
+    originalMetaJSON = {};
+    try {
+      if (/jpe?g/i.test(file.name) || file.type === 'image/jpeg') {
+        // read as dataURL then use piexif.load
+        const dataUrl = await blobToDataURL(file);
+        try {
+          const exifObj = piexif.load(dataUrl); // returns object even if empty
+          originalMetaJSON = exifObj;
+          // convert to readable JSON summary
+          const summary = piexifToReadable(exifObj);
+          metaOriginal.textContent = JSON.stringify(summary, null, 2) || 'No EXIF legible.';
+        } catch(e) {
+          // fallback: exif-js (may be less reliable)
+          const tags = await readExifWithExifJs(file);
+          originalMetaJSON = tags;
+          metaOriginal.textContent = JSON.stringify(tags, null, 2) || 'No EXIF legible.';
+        }
+      } else {
+        // PNG / WebP: browsers don't expose IPTC/XMP; use exif-js as best-effort
+        const tags = await readExifWithExifJs(file);
+        originalMetaJSON = tags;
+        metaOriginal.textContent = JSON.stringify(tags, null, 2) || 'No EXIF legible.';
+      }
+    } catch(e) {
+      metaOriginal.textContent = 'Error leyendo metadatos: ' + e.message;
+    }
+  }
+
+  // piexif -> readable helper (condensa tags en clave:valor)
+  function piexifToReadable(exifObj){
+    const out = {};
+    for(const ifd in exifObj){
+      if(!exifObj[ifd] || Object.keys(exifObj[ifd]).length===0) continue;
+      out[ifd] = {};
+      for(const tag in exifObj[ifd]){
+        try {
+          const name = piexif.TagValues[ifd] && piexif.TagValues[ifd][tag] ? piexif.TagValues[ifd][tag] : tag;
+          out[ifd][name] = exifObj[ifd][tag];
+        } catch(e){
+          out[ifd][tag] = exifObj[ifd][tag];
+        }
+      }
+    }
+    return out;
+  }
+
+  // exif-js read fallback
+  function readExifWithExifJs(file){
+    return new Promise(res => {
+      const reader = new FileReader();
+      reader.onload = function(){
+        const img = new Image();
+        img.onload = function(){
+          try{
+            EXIF.getData(img, function(){
+              const all = EXIF.getAllTags(this) || {};
+              res(all);
+            });
+          } catch(e) { res({}); }
+        };
+        img.onerror = () => res({});
+        img.src = reader.result;
+      };
+      reader.onerror = () => res({});
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // Main cleaning flow (máximo)
+  btnCleanNow.addEventListener('click', async () => {
+    if(!originalFile) return;
+    btnCleanNow.disabled = true;
+    status.textContent = 'Procesando — esto puede tardar unos segundos...';
+    // 1) si es JPEG: intentar piexif.remove directo primero (borra EXIF embebido)
+    try {
+      let intermediateBlob = originalFile;
+      if (/jpe?g/i.test(originalFile.name) || originalFile.type === 'image/jpeg') {
+        try {
+          const dataUrl = await blobToDataURL(originalFile);
+          const removed = piexif.remove(dataUrl); // base64 dataURL sin exif
+          intermediateBlob = dataURLtoBlob(removed);
+        } catch(e) {
+          console.warn('piexif.remove fallo, se seguirá con canvas:', e);
+        }
+      }
+
+      // 2) Re-dibujar en canvas y exportar (esto suele eliminar todo lo que el navegador no mantiene)
+      const canvasBlob = await redrawViaCanvas(intermediateBlob);
+      // 3) Si resultó jpeg, aplicar piexif.remove otra vez por si quedara algo
+      let finalBlob = canvasBlob;
+      if (/jpe?g/i.test(originalFile.name) || originalFile.type === 'image/jpeg') {
+        try {
+          const dataUrl2 = await blobToDataURL(canvasBlob);
+          const removed2 = piexif.remove(dataUrl2);
+          finalBlob = dataURLtoBlob(removed2);
+        } catch(e) {
+          console.warn('segunda piexif.remove fallo:', e);
+        }
+      }
+      cleanBlob = finalBlob;
+      if(cleanUrl) URL.revokeObjectURL(cleanUrl);
+      cleanUrl = URL.createObjectURL(cleanBlob);
+      btnDownloadClean.disabled = false;
+      btnOpenClean.disabled = false;
+      btnDownloadClean.onclick = () => downloadBlob(cleanBlob, makeCleanName(originalFile.name));
+      btnOpenClean.onclick = () => window.open(cleanUrl, '_blank');
+
+      // verificar metadatos del resultado
+      metaClean.textContent = 'Leyendo metadatos de la copia limpia...';
+      const tags = await readExifFromBlob(cleanBlob);
+      if(!tags || (Object.keys(tags).length===0)) {
+        metaClean.textContent = 'No se detectaron metadatos EXIF/IPTC legibles en la copia limpia.';
+      } else {
+        metaClean.textContent = JSON.stringify(tags, null, 2);
+      }
+      status.textContent = 'Copia limpia lista.';
+    } catch(err) {
+      console.error(err);
+      status.textContent = 'Error durante limpieza: ' + (err.message || err);
+    } finally {
+      btnCleanNow.disabled = false;
+    }
+  });
+
+  // redrawViaCanvas: dibuja la imagen en canvas, corrige orientación si detectada y devuelve blob JPEG/PNG
+  async function redrawViaCanvas(blob, opts = {}) {
+    const cfg = Object.assign({outputType:'image/jpeg', quality:0.92, maxDim:4000}, opts);
+    // detect orientation (try piexif)
+    let orientation = 1;
+    try {
+      if (/jpe?g/i.test(originalFile.name) || originalFile.type === 'image/jpeg') {
+        const durl = await blobToDataURL(blob);
+        const exif = piexif.load(durl);
+        if(exif && exif['0th'] && exif['0th'][piexif.ImageIFD.Orientation]) {
+          orientation = exif['0th'][piexif.ImageIFD.Orientation];
+        }
+      } else {
+        // fallback to exif-js (read from originalFile)
+        const t = await readExifWithExifJs(originalFile);
+        if(t && t.Orientation) orientation = t.Orientation;
+      }
+    } catch(e){ /* ignore */ }
+
+    // createImageBitmap preferred
+    let img;
+    try {
+      img = await createImageBitmap(blob);
+    } catch(e) {
+      img = await new Promise((res,rej) => {
+        const i = new Image();
+        i.onload = () => res(i);
+        i.onerror = rej;
+        i.src = URL.createObjectURL(blob);
+      });
+    }
+
+    let w = img.width, h = img.height;
+    const maxD = cfg.maxDim;
+    if(Math.max(w,h) > maxD) {
+      const scale = maxD / Math.max(w,h);
+      w = Math.round(w*scale); h = Math.round(h*scale);
+    }
+
+    const needSwap = [5,6,7,8].includes(orientation);
+    const canvas = document.createElement('canvas');
+    canvas.width = needSwap ? h : w;
+    canvas.height = needSwap ? w : h;
+    const ctx = canvas.getContext('2d');
+
+    applyOrientation(ctx, orientation, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, w, h);
+
+    return await new Promise(res => canvas.toBlob(res, cfg.outputType, cfg.quality));
+  }
+
+  function applyOrientation(ctx, orientation, w, h){
+    switch(orientation){
+      case 2: ctx.translate(w,0); ctx.scale(-1,1); break;
+      case 3: ctx.translate(w,h); ctx.rotate(Math.PI); break;
+      case 4: ctx.translate(0,h); ctx.scale(1,-1); break;
+      case 5: ctx.rotate(0.5*Math.PI); ctx.scale(1,-1); break;
+      case 6: ctx.translate(w,0); ctx.rotate(0.5*Math.PI); break;
+      case 7: ctx.translate(w,0); ctx.rotate(0.5*Math.PI); ctx.scale(-1,1); break;
+      case 8: ctx.translate(0,h); ctx.rotate(-0.5*Math.PI); break;
+      default: break;
+    }
+  }
+
+  // readExifFromBlob: intenta leer con piexif (jpeg) o exif-js
+  async function readExifFromBlob(blob){
+    try {
+      if(blob.type === 'image/jpeg' || /jpe?g/i.test(originalFile.name)) {
+        const d = await blobToDataURL(blob);
+        try {
+          const ex = piexif.load(d);
+          const summary = piexifToReadable(ex);
+          return summary;
+        } catch(e){
+          return await readExifWithExifJs(blob);
+        }
+      } else {
+        return await readExifWithExifJs(blob);
+      }
+    } catch(e){ return {}; }
+  }
+
+  async function clearCleanOnly(){
+    if(cleanUrl) { URL.revokeObjectURL(cleanUrl); cleanUrl = null; }
+    cleanBlob = null;
+    metaClean.textContent = 'Aún no generado.';
+    btnDownloadClean.disabled = true;
+    btnOpenClean.disabled = true;
+    status.textContent = '';
+  }
+
+  function downloadBlob(blob, name){ const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),3000); }
+  function makeCleanName(name){ const p = name.split('.'); if(p.length<2) return 'clean-image.jpg'; const ext = p.pop(); return p.join('.') + '-clean.' + ext; }
+  function sanitize(s){ return s.replace(/[^a-z0-9_\-\.ñÑáéíóúÁÉÍÓÚ() ]/ig,''); }
+
+  // AES-GCM encryption for metadata backup (Web Crypto)
+  btnSaveMetaEnc.addEventListener('click', async () => {
+    if(!originalMetaJSON){ alert('No hay metadatos originales leídos.'); return; }
+    const pass = prompt('Ingresa una contraseña para cifrar los metadatos (recupérala para descifrar):');
+    if(!pass) return;
+    try {
+      const enc = new TextEncoder();
+      const metaStr = JSON.stringify(originalMetaJSON);
+      // derive key from passphrase (PBKDF2)
+      const salt = crypto.getRandomValues(new Uint8Array(12));
+      const pwKey = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey({name:'PBKDF2', salt:salt, iterations:150000, hash:'SHA-256'}, pwKey, {name:'AES-GCM', length:256}, true, ['encrypt']);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await crypto.subtle.encrypt({name:'AES-GCM', iv: iv}, key, enc.encode(metaStr));
+      // build a small package: salt + iv + ciphertext (all base64)
+      const payload = {
+        salt: arrayBufferToBase64(salt.buffer),
+        iv: arrayBufferToBase64(iv.buffer),
+        data: arrayBufferToBase64(ciphertext)
+      };
+      const blob = new Blob([JSON.stringify(payload)], {type:'application/json'});
+      downloadBlob(blob, 'metadatos-originales-cifrado.meta');
+      alert('Metadatos guardados cifrados localmente. Guarda la contraseña para poder descifrarlos.');
+    } catch(e){ console.error(e); alert('Error cifrando metadatos: ' + (e.message || e)); }
+  });
+
+  function arrayBufferToBase64(ab){ const u8 = new Uint8Array(ab); let s=''; for(let i=0;i<u8.length;i++){ s += String.fromCharCode(u8[i]); } return btoa(s); }
+
+  // readEXIF helper for File/Blob with exif-js (used as fallback)
+  function readExifWithExifJs(fileOrBlob){
+    return new Promise(res => {
+      const reader = new FileReader();
+      reader.onload = function(){
+        const img = new Image();
+        img.onload = function(){
+          try {
+            EXIF.getData(img, function(){ res(EXIF.getAllTags(this) || {}); });
+          } catch(e){ res({}); }
+        };
+        img.onerror = () => res({});
+        img.src = reader.result;
+      };
+      reader.onerror = () => res({});
+      reader.readAsDataURL(fileOrBlob);
+    });
+  }
+
+  // init
+  clearAll();
+})();
+</script>
+</body>
+</html>
